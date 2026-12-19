@@ -19,14 +19,17 @@
   </div>
 
   <div class="meeting-layout">
+    <!-- Left: Stage & Queue Controls -->
     <div class="stage-wrap">
       <div id="spotlightCard" class="spotlight-card">
         <div id="timerPill" class="timer-pill hidden">40s</div>
         <canvas id="avatarCanvas" class="avatar-canvas" width="240" height="240"></canvas>
         <h3 id="speakerLabel" style="margin-top:10px;">Mic Standby (Muted)</h3>
         <div id="queueStatus" style="font-size:12px;color:var(--muted);margin-top:4px;">Queue khali hai — bolne ke liye button dabayein.</div>
+        <div id="liveInterim" style="font-size:12.5px;color:#fbbf24;margin-top:6px;min-height:18px;text-align:center;"></div>
       </div>
 
+      <!-- Hidden video element for Mobile Canvas PiP -->
       <video id="pipVideo" class="hidden" muted playsinline autoplay></video>
 
       <div class="controls-bar">
@@ -43,6 +46,7 @@
       </div>
     </div>
 
+    <!-- Right: Admin Laptop Live Transcript Drawer (hidden on mobile) -->
     <div class="transcript-drawer desktop-only" id="txDrawer">
       <div class="drawer-header">
         <span>Live Transcript & Sync</span>
@@ -52,7 +56,7 @@
         <div class="tx-meta">Speech engine starts automatically when your green mic token is active.</div>
       </div>
       <div style="padding:10px;border-top:1px solid var(--border);display:flex;gap:6px;">
-        <input type="text" id="manualNoteInput" placeholder="Quick note add karein..." style="margin:0;" />
+        <input type="text" id="manualNoteInput" placeholder="Quick note add karein..." style="margin:0;" onkeydown="if(event.key==='Enter') addManualLine()" />
         <button onclick="addManualLine()" class="btn-gold">Add</button>
       </div>
     </div>
@@ -73,6 +77,7 @@
       document.getElementById('syncEndBtn').classList.remove('hidden');
     }
 
+    // Silent GPS Stamp (Admin visibility only)
     window.logSilentGps(roomId, user.name);
 
     let vocabList = [];
@@ -85,6 +90,7 @@
     let secondsLeft = 0;
     let queue = [];
     let activeSpeaker = null;
+    let lastInterimText = '';
 
     async function boot() {
       const cached = await window.AvatarEngine.getFromCache(user.id);
@@ -111,6 +117,7 @@
         activeSpeaker = null;
         document.getElementById('spotlightCard').classList.remove('speaking');
         document.getElementById('speakerLabel').textContent = 'Mic Standby (Muted)';
+        document.getElementById('liveInterim').textContent = '';
         document.getElementById('timerPill').classList.add('hidden');
         document.getElementById('doneSpeakBtn').classList.add('hidden');
         document.getElementById('joinQueueBtn').classList.remove('hidden');
@@ -150,8 +157,14 @@
       updateTimerUI();
     }
 
-    function finishSpeaking() {
+    async function finishSpeaking() {
       clearInterval(timerInterval);
+      // Save any unfinished interim text before stopping
+      if (lastInterimText && activeSpeaker) {
+        const finalChunk = window.applyVocabCorrection(lastInterimText.trim(), vocabList);
+        lastInterimText = '';
+        if (finalChunk) await recordLine(activeSpeaker.name, finalChunk);
+      }
       stopAudioAndSpeech();
       activeSpeaker = null;
       startNextSpeaker();
@@ -172,6 +185,9 @@
     }
 
     async function startAudioAndSpeech() {
+      const dot = document.getElementById('syncDot');
+      const liveEl = document.getElementById('liveInterim');
+
       try {
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -180,31 +196,63 @@
         stopAnalyzer = window.AvatarEngine.attachMicAnalyzer(micStream, (lvl) => {
           if (renderer) renderer.setAudioLevel(lvl);
         });
-      } catch (_) {}
+      } catch (err) {
+        if (dot) dot.textContent = `🔴 Mic blocked: ${err.name}`;
+        if (liveEl) liveEl.textContent = 'Browser mein Microphone permission Allow karein.';
+      }
 
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) return;
+      if (!SR) {
+        if (liveEl) liveEl.textContent = 'Speech Recognition is browser par supported nahi hai (Chrome use karein).';
+        return;
+      }
+
       recognition = new SR();
       recognition.lang = 'en-IN';
       recognition.continuous = true;
-      recognition.interimResults = false;
+      recognition.interimResults = true;
+
+      recognition.onstart = () => {
+        if (liveEl) liveEl.textContent = 'Listening...';
+      };
+
+      recognition.onerror = (e) => {
+        if (dot) dot.textContent = `🔴 Speech err: ${e.error}`;
+        if (liveEl) liveEl.textContent = `Speech error: ${e.error}`;
+      };
 
       recognition.onresult = async (ev) => {
+        let interim = '';
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          if (!ev.results[i].isFinal) continue;
-          const raw = ev.results[i][0].transcript.trim();
-          const corrected = window.applyVocabCorrection(raw, vocabList);
-          await recordLine(user.name, corrected);
+          const chunk = ev.results[i][0].transcript;
+          if (ev.results[i].isFinal) {
+            lastInterimText = '';
+            const corrected = window.applyVocabCorrection(chunk.trim(), vocabList);
+            if (corrected) await recordLine(user.name, corrected);
+          } else {
+            interim += chunk;
+          }
+        }
+        lastInterimText = interim;
+        if (liveEl) liveEl.textContent = interim ? `Listening: "${interim}"` : 'Listening...';
+      };
+
+      recognition.onend = () => {
+        if (activeSpeaker && activeSpeaker.id === user.id) {
+          try { recognition.start(); } catch (_) {}
         }
       };
-      recognition.onend = () => { if (activeSpeaker && activeSpeaker.id === user.id) try { recognition.start(); } catch (_) {} };
+
       try { recognition.start(); } catch (_) {}
     }
 
     function stopAudioAndSpeech() {
       if (stopAnalyzer) { stopAnalyzer(); stopAnalyzer = null; }
       if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-      if (recognition) { try { recognition.onend = null; recognition.stop(); } catch (_) {} recognition = null; }
+      if (recognition) {
+        try { recognition.onend = null; recognition.stop(); } catch (_) {}
+        recognition = null;
+      }
       if (renderer) renderer.setAudioLevel(0);
     }
 
@@ -240,7 +288,7 @@
     }
 
     async function syncAndSaveMeeting() {
-      finishSpeaking();
+      await finishSpeaking();
       const dot = document.getElementById('syncDot');
       dot.textContent = '⏳ Syncing to Sheet...';
       const sorted = [...transcriptLines].sort((a, b) => a.timestamp - b.timestamp);
