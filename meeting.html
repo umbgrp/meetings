@@ -13,6 +13,8 @@
       <span id="modeBadge" class="badge badge-blue">2.5D Avatar Mode (~24 kbps)</span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
+      <button onclick="requestPermissions()" id="permBtn" class="btn-gold">🎤📷 Allow Mic & Cam</button>
+      <button onclick="toggleVideoMode()" id="videoToggleBtn" class="btn-blue">📷 Live Video ON</button>
       <button onclick="togglePiP()">PiP Window</button>
       <button onclick="location.href='index.html'">Back to Lobby</button>
     </div>
@@ -23,10 +25,15 @@
     <div class="stage-wrap">
       <div id="spotlightCard" class="spotlight-card">
         <div id="timerPill" class="timer-pill hidden">40s</div>
+        <!-- 2.5D Avatar Canvas -->
         <canvas id="avatarCanvas" class="avatar-canvas" width="240" height="240"></canvas>
+        <!-- Live Camera Video Element (hidden in 2.5D mode) -->
+        <video id="localVideo" class="avatar-canvas hidden" autoplay muted playsinline style="transform: scaleX(-1); object-fit: cover;"></video>
+
         <h3 id="speakerLabel" style="margin-top:10px;">Mic Standby (Muted)</h3>
         <div id="queueStatus" style="font-size:12px;color:var(--muted);margin-top:4px;">Queue khali hai — bolne ke liye button dabayein.</div>
         <div id="liveInterim" style="font-size:12.5px;color:#fbbf24;margin-top:6px;min-height:18px;text-align:center;"></div>
+        <div id="permStatus" style="font-size:11.5px;color:#94a3b8;margin-top:4px;"></div>
       </div>
 
       <!-- Hidden video element for Mobile Canvas PiP -->
@@ -77,13 +84,14 @@
       document.getElementById('syncEndBtn').classList.remove('hidden');
     }
 
-    // Silent GPS Stamp (Admin visibility only)
     window.logSilentGps(roomId, user.name);
 
     let vocabList = [];
     let transcriptLines = [];
     let renderer = null;
     let micStream = null;
+    let camStream = null;
+    let isVideoMode = false;
     let stopAnalyzer = null;
     let recognition = null;
     let timerInterval = null;
@@ -103,6 +111,56 @@
       } catch (_) {}
 
       try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch (_) {}
+    }
+
+    // 1-Click Permission Button (Mic + Camera)
+    async function requestPermissions() {
+      const status = document.getElementById('permStatus');
+      const btn = document.getElementById('permBtn');
+      status.textContent = 'Requesting Mic & Camera permission...';
+      try {
+        const testStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        testStream.getTracks().forEach(t => t.stop());
+        status.textContent = '✅ Mic & Camera permission granted!';
+        btn.textContent = '✅ Permissions OK';
+        btn.classList.remove('btn-gold');
+        btn.classList.add('btn-green');
+      } catch (err) {
+        status.textContent = `🔴 Permission blocked (${err.name}). Address bar ke lock icon se Allow karein.`;
+      }
+    }
+
+    // Toggle between 2.5D Avatar Mode and Live Camera Video
+    async function toggleVideoMode() {
+      const canvas = document.getElementById('avatarCanvas');
+      const vid = document.getElementById('localVideo');
+      const btn = document.getElementById('videoToggleBtn');
+      const badge = document.getElementById('modeBadge');
+
+      if (!isVideoMode) {
+        try {
+          camStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 320, height: 240, frameRate: 15 },
+            audio: false
+          });
+          vid.srcObject = camStream;
+          canvas.classList.add('hidden');
+          vid.classList.remove('hidden');
+          isVideoMode = true;
+          btn.textContent = '🎭 Switch to 2.5D Avatar';
+          badge.textContent = 'Live Video Mode (Low-Res 240p)';
+        } catch (e) {
+          document.getElementById('permStatus').textContent = `🔴 Camera error: ${e.name}. Pehle 'Allow Mic & Cam' dabayein.`;
+        }
+      } else {
+        if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+        vid.srcObject = null;
+        vid.classList.add('hidden');
+        canvas.classList.remove('hidden');
+        isVideoMode = false;
+        btn.textContent = '📷 Live Video ON';
+        badge.textContent = '2.5D Avatar Mode (~24 kbps)';
+      }
     }
 
     function requestToSpeak() {
@@ -159,7 +217,6 @@
 
     async function finishSpeaking() {
       clearInterval(timerInterval);
-      // Save any unfinished interim text before stopping
       if (lastInterimText && activeSpeaker) {
         const finalChunk = window.applyVocabCorrection(lastInterimText.trim(), vocabList);
         lastInterimText = '';
@@ -193,17 +250,35 @@
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           video: false
         });
-        stopAnalyzer = window.AvatarEngine.attachMicAnalyzer(micStream, (lvl) => {
+        // Boosted sensitivity for clear 2.5D lip-sync movement
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        const src = ctx.createMediaStreamSource(micStream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        let active = true;
+        const tick = () => {
+          if (!active) return;
+          analyser.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 2; i <= 35; i++) sum += data[i];
+          const avg = sum / 34;
+          const lvl = avg > 8 ? Math.min(1, (avg - 8) / 45) : 0;
           if (renderer) renderer.setAudioLevel(lvl);
-        });
+          requestAnimationFrame(tick);
+        };
+        tick();
+        stopAnalyzer = () => { active = false; ctx.close(); };
       } catch (err) {
         if (dot) dot.textContent = `🔴 Mic blocked: ${err.name}`;
-        if (liveEl) liveEl.textContent = 'Browser mein Microphone permission Allow karein.';
+        if (liveEl) liveEl.textContent = 'Pehle upar "Allow Mic & Cam" button dabayein.';
       }
 
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) {
-        if (liveEl) liveEl.textContent = 'Speech Recognition is browser par supported nahi hai (Chrome use karein).';
+        if (liveEl) liveEl.textContent = 'Speech Recognition supported nahi hai (Chrome use karein).';
         return;
       }
 
@@ -212,15 +287,11 @@
       recognition.continuous = true;
       recognition.interimResults = true;
 
-      recognition.onstart = () => {
-        if (liveEl) liveEl.textContent = 'Listening...';
-      };
-
+      recognition.onstart = () => { if (liveEl) liveEl.textContent = 'Listening...'; };
       recognition.onerror = (e) => {
         if (dot) dot.textContent = `🔴 Speech err: ${e.error}`;
         if (liveEl) liveEl.textContent = `Speech error: ${e.error}`;
       };
-
       recognition.onresult = async (ev) => {
         let interim = '';
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
@@ -236,13 +307,11 @@
         lastInterimText = interim;
         if (liveEl) liveEl.textContent = interim ? `Listening: "${interim}"` : 'Listening...';
       };
-
       recognition.onend = () => {
         if (activeSpeaker && activeSpeaker.id === user.id) {
           try { recognition.start(); } catch (_) {}
         }
       };
-
       try { recognition.start(); } catch (_) {}
     }
 
@@ -319,9 +388,9 @@
 
     async function togglePiP() {
       try {
-        const canvas = document.getElementById('avatarCanvas');
+        const target = isVideoMode ? document.getElementById('localVideo') : document.getElementById('avatarCanvas');
         const vid = document.getElementById('pipVideo');
-        vid.srcObject = canvas.captureStream(15);
+        vid.srcObject = isVideoMode ? camStream : target.captureStream(15);
         await vid.play();
         if (document.pictureInPictureElement) await document.exitPictureInPicture();
         else await vid.requestPictureInPicture();
