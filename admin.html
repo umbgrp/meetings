@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Umbrella Meeting Portal — Admin Panel</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span>☂ Admin Command Panel</span>
+      <span class="brand-badge">RESTRICTED</span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button onclick="location.href='index.html'">Lobby</button>
+      <button onclick="location.href='meeting.html'" class="btn-green">Open Room</button>
+    </div>
+  </div>
+
+  <div class="container">
+    <div class="grid-2">
+      <div class="card">
+        <h3>Upload / Lock Staff Avatar</h3>
+        <label>Staff Email / User ID</label>
+        <input type="text" id="staffId" placeholder="e.g. ankit@umbrellagroup.one" />
+        <label>Staff Name</label>
+        <input type="text" id="staffName" placeholder="Ankit" />
+        <label>Select Clean Close-Up Photo</label>
+        <input type="file" id="staffFile" accept="image/*" />
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;">
+          <input type="checkbox" id="lockAvatarChk" checked style="width:auto;margin:0;" />
+          Lock Avatar (staff khud change na kar sake)
+        </label>
+        <button class="btn-gold" style="width:100%;margin-top:12px;" onclick="adminSaveAvatar()">Save & Lock Avatar</button>
+        <div id="adminAvatarMsg" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>Self-Learning Hinglish Dictionary</h3>
+        <div class="grid-2">
+          <div>
+            <label>Galat Word (Speech output)</label>
+            <input type="text" id="wrongWord" placeholder="e.g. air b" />
+          </div>
+          <div>
+            <label>Sahi Word</label>
+            <input type="text" id="correctWord" placeholder="e.g. AERB" />
+          </div>
+        </div>
+        <button class="btn-blue" style="width:100%;margin-top:10px;" onclick="addVocabWord()">Add / Approve Word</button>
+        <div id="vocabTableWrap" style="max-height:180px;overflow-y:auto;margin-top:8px;"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3>Meeting Transcripts & Mail-Ready MoM</h3>
+        <button onclick="loadMeetings()">Refresh</button>
+      </div>
+      <div id="meetingsWrap" style="margin-top:8px;">Loading...</div>
+    </div>
+  </div>
+
+  <script src="avatar-engine.js"></script>
+  <script src="call-engine.js"></script>
+  <script>
+    const user = window.Session.get();
+    if (!user || !user.isAdmin) {
+      alert('Sirf Admin is page ko khol sakte hain.');
+      location.href = 'index.html';
+    }
+
+    let cachedMeetings = [];
+
+    async function adminSaveAvatar() {
+      const id = document.getElementById('staffId').value.trim();
+      const name = document.getElementById('staffName').value.trim();
+      const file = document.getElementById('staffFile').files[0];
+      const lockAvatar = document.getElementById('lockAvatarChk').checked;
+      const msg = document.getElementById('adminAvatarMsg');
+      if (!id || !file) { msg.textContent = 'Staff ID aur photo dono zaroori hain.'; return; }
+      msg.textContent = 'Uploading to Portal_Avatars...';
+      const dataUrl = await window.AvatarEngine.cropImageToAvatarDataUrl(file, 320);
+      const res = await window.PortalAPI.post({
+        action: 'saveAvatar', userId: id, name: name || id,
+        imageBase64: dataUrl, isAdminOverride: true, lockAvatar
+      });
+      msg.textContent = res.ok ? `✅ Saved v${res.version} (Locked: ${res.isLocked})` : ('Error: ' + res.error);
+    }
+
+    async function loadVocab() {
+      const res = await window.PortalAPI.get({ action: 'getVocab' });
+      const wrap = document.getElementById('vocabTableWrap');
+      if (!res.ok || !res.vocab.length) { wrap.innerHTML = '<div style="font-size:12px;color:var(--muted);">No words yet.</div>'; return; }
+      wrap.innerHTML = `<table><thead><tr><th>Galat</th><th>Sahi</th><th>Status</th></tr></thead><tbody>` +
+        res.vocab.map(v => `<tr><td>${v.wrong}</td><td>${v.correct}</td><td><span class="badge badge-green">${v.status}</span></td></tr>`).join('') +
+        `</tbody></table>`;
+    }
+
+    async function addVocabWord() {
+      const wrong = document.getElementById('wrongWord').value.trim();
+      const correct = document.getElementById('correctWord').value.trim();
+      if (!wrong || !correct) return;
+      await window.PortalAPI.post({ action: 'addVocab', wrong, correct, status: 'Approved' });
+      document.getElementById('wrongWord').value = '';
+      document.getElementById('correctWord').value = '';
+      loadVocab();
+    }
+
+    async function loadMeetings() {
+      const res = await window.PortalAPI.get({ action: 'getMeetings' });
+      const wrap = document.getElementById('meetingsWrap');
+      if (!res.ok || !res.meetings.length) { wrap.innerHTML = '<div style="font-size:12px;color:var(--muted);">Abhi koi meeting save nahi hui hai.</div>'; return; }
+      cachedMeetings = res.meetings;
+      wrap.innerHTML = `<table><thead><tr><th>Meeting ID</th><th>Date</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
+        res.meetings.map((m, i) => `
+          <tr>
+            <td><strong>${m.meetingId}</strong></td>
+            <td>${m.dateTime}</td>
+            <td><span class="badge badge-green">${m.syncStatus}</span></td>
+            <td><button class="btn-gold" onclick="copyMoMByIndex(${i})">1-Click Copy MoM</button></td>
+          </tr>`).join('') +
+        `</tbody></table>`;
+    }
+
+    // Safe index-based copy (avoids inline HTML quote-escaping bug)
+    function copyMoMByIndex(i) {
+      const m = cachedMeetings[i];
+      if (!m) return;
+      navigator.clipboard.writeText(m.mailReadyMoM || m.rawTranscript || '').then(() => alert('Mail-Ready MoM copied!'));
+    }
+
+    loadVocab();
+    loadMeetings();
+  </script>
+</body>
+</html>

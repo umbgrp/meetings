@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Umbrella Meeting Portal — Lobby</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span>☂ Umbrella Meeting Portal</span>
+      <span class="brand-badge">LOW-BANDWIDTH 2.5D</span>
+    </div>
+    <div id="topActions" class="hidden">
+      <button onclick="location.href='admin.html'" id="adminBtn" class="btn-gold hidden">Admin Panel</button>
+      <button onclick="logout()" class="btn-red">Logout</button>
+    </div>
+  </div>
+
+  <div class="container">
+    <div id="loginCard" class="card" style="max-width:460px;margin:30px auto;">
+      <h3>Master Portal Verification</h3>
+      <p style="font-size:12.5px;color:var(--muted);margin-top:4px;">
+        Apna registered Email / User ID daalein (Master Sheet tick-box access check hoga).
+      </p>
+      <label>Registered Email / ID</label>
+      <input type="text" id="userIdInput" placeholder="e.g. ankit@umbrellagroup.one" />
+      <button class="btn-green" style="width:100%;margin-top:12px;" onclick="verifyAndLogin()">Verify & Enter Lobby</button>
+      <div id="loginMsg" style="font-size:12px;margin-top:10px;color:#fbbf24;"></div>
+    </div>
+
+    <div id="lobbyCard" class="hidden">
+      <div class="grid-2">
+        <div class="card">
+          <h3 id="welcomeName">Welcome</h3>
+          <p id="welcomeRole" style="font-size:12px;color:var(--muted);margin-top:3px;"></p>
+          <div style="margin-top:14px;">
+            <label>Meeting Room ID</label>
+            <input type="text" id="roomIdInput" value="MTG-2026-DAILY" />
+            <button class="btn-green" style="width:100%;margin-top:12px;" onclick="joinMeeting()">Join 2.5D Meeting Room</button>
+          </div>
+          <p id="backlogStatus" style="font-size:11.5px;color:#4ade80;margin-top:10px;"></p>
+        </div>
+
+        <div class="card">
+          <h4>Your Serious 2.5D Avatar</h4>
+          <div style="display:flex;align-items:center;gap:14px;margin-top:10px;">
+            <img id="avatarPreview" src="" alt="Avatar" style="width:76px;height:76px;border-radius:50%;border:2px solid var(--gold);object-fit:cover;background:#0f172a;" />
+            <div style="flex:1;">
+              <input type="file" id="avatarFile" accept="image/*" />
+              <button class="btn-blue" style="margin-top:8px;width:100%;" onclick="uploadMyAvatar()">Upload & Save Avatar</button>
+              <div id="avatarMsg" style="font-size:11.5px;color:var(--muted);margin-top:4px;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="avatar-engine.js"></script>
+  <script src="call-engine.js"></script>
+  <script>
+    let currentUser = null;
+
+    async function init() {
+      const urlId = new URLSearchParams(location.search).get('id');
+      if (urlId) {
+        document.getElementById('userIdInput').value = urlId;
+        await verifyAndLogin();
+        return;
+      }
+      const saved = window.Session.get();
+      if (saved) {
+        currentUser = saved;
+        showLobby();
+      }
+    }
+
+    async function verifyAndLogin() {
+      const id = document.getElementById('userIdInput').value.trim();
+      const msg = document.getElementById('loginMsg');
+      if (!id) { msg.textContent = 'Please enter Email/ID.'; return; }
+      msg.textContent = 'Verifying with Master Sheet...';
+      try {
+        const res = await window.PortalAPI.get({ action: 'verifyUser', id });
+        if (!res.ok) { msg.textContent = 'Error: ' + (res.error || 'Could not verify'); return; }
+        if (!res.allowed) {
+          msg.textContent = 'Access denied: Master Sheet mein Meeting Portal tick-box unchecked hai.';
+          return;
+        }
+        currentUser = res.user;
+        window.Session.set(currentUser);
+        showLobby();
+      } catch (e) {
+        msg.textContent = 'Network error: ' + e.message;
+      }
+    }
+
+    async function showLobby() {
+      document.getElementById('loginCard').classList.add('hidden');
+      document.getElementById('lobbyCard').classList.remove('hidden');
+      document.getElementById('topActions').classList.remove('hidden');
+      if (currentUser.isAdmin) document.getElementById('adminBtn').classList.remove('hidden');
+
+      document.getElementById('welcomeName').textContent = `Welcome, ${currentUser.name}`;
+      document.getElementById('welcomeRole').textContent = `Role: ${currentUser.role} | ID: ${currentUser.id}`;
+
+      const flushed = await window.flushOfflineOutbox();
+      if (flushed > 0) {
+        document.getElementById('backlogStatus').textContent = `✅ Purani meeting ke ${flushed} pending lines automatically sync ho gaye.`;
+      }
+
+      const cached = await window.AvatarEngine.getFromCache(currentUser.id);
+      if (cached && cached.pngLink) document.getElementById('avatarPreview').src = cached.pngLink;
+    }
+
+    async function uploadMyAvatar() {
+      const file = document.getElementById('avatarFile').files[0];
+      const msg = document.getElementById('avatarMsg');
+      if (!file) { msg.textContent = 'Pehle photo select karein.'; return; }
+      msg.textContent = 'Cropping & uploading to Drive...';
+      try {
+        const dataUrl = await window.AvatarEngine.cropImageToAvatarDataUrl(file, 320);
+        const res = await window.PortalAPI.post({
+          action: 'saveAvatar',
+          userId: currentUser.id,
+          name: currentUser.name,
+          imageBase64: dataUrl,
+          isAdminOverride: currentUser.isAdmin
+        });
+        if (!res.ok) { msg.textContent = 'Blocked: ' + res.error; return; }
+        await window.AvatarEngine.saveToCache({ userId: currentUser.id, name: currentUser.name, pngLink: dataUrl });
+        document.getElementById('avatarPreview').src = dataUrl;
+        msg.textContent = `✅ Avatar saved (v${res.version})!`;
+      } catch (e) {
+        msg.textContent = 'Upload failed: ' + e.message;
+      }
+    }
+
+    function joinMeeting() {
+      const room = document.getElementById('roomIdInput').value.trim() || 'MTG-2026-DAILY';
+      location.href = `meeting.html?room=${encodeURIComponent(room)}`;
+    }
+
+    function logout() {
+      window.Session.clear();
+      location.reload();
+    }
+
+    init();
+  </script>
+</body>
+</html>

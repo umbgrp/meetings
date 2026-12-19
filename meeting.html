@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Umbrella Meeting Room — Live</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span id="roomTitle">Room: MTG-2026-DAILY</span>
+      <span id="modeBadge" class="badge badge-blue">2.5D Avatar Mode (~24 kbps)</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button onclick="togglePiP()">PiP Window</button>
+      <button onclick="location.href='index.html'">Back to Lobby</button>
+    </div>
+  </div>
+
+  <div class="meeting-layout">
+    <div class="stage-wrap">
+      <div id="spotlightCard" class="spotlight-card">
+        <div id="timerPill" class="timer-pill hidden">40s</div>
+        <canvas id="avatarCanvas" class="avatar-canvas" width="240" height="240"></canvas>
+        <h3 id="speakerLabel" style="margin-top:10px;">Mic Standby (Muted)</h3>
+        <div id="queueStatus" style="font-size:12px;color:var(--muted);margin-top:4px;">Queue khali hai — bolne ke liye button dabayein.</div>
+      </div>
+
+      <video id="pipVideo" class="hidden" muted playsinline autoplay></video>
+
+      <div class="controls-bar">
+        <button id="joinQueueBtn" class="btn-green" onclick="requestToSpeak()">✋ Bolna Hai (40s)</button>
+        <button id="doneSpeakBtn" class="btn-red hidden" onclick="finishSpeaking()">✅ Done Speaking</button>
+        <button id="extendBtn" class="btn-gold hidden" onclick="extendTimer()">+30s Extend (Admin)</button>
+        <button id="forceMuteBtn" class="btn-red hidden" onclick="forceMute()">Force Mute (Admin)</button>
+        <button id="syncEndBtn" class="btn-blue hidden" onclick="syncAndSaveMeeting()">Sync All & End Meeting</button>
+      </div>
+
+      <div class="card" style="padding:12px;">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Active Speaker Queue</div>
+        <div id="queueList" style="display:flex;gap:8px;flex-wrap:wrap;font-size:12px;">—</div>
+      </div>
+    </div>
+
+    <div class="transcript-drawer desktop-only" id="txDrawer">
+      <div class="drawer-header">
+        <span>Live Transcript & Sync</span>
+        <span id="syncDot" class="badge badge-green">🟢 Synced</span>
+      </div>
+      <div class="transcript-log" id="transcriptLog">
+        <div class="tx-meta">Speech engine starts automatically when your green mic token is active.</div>
+      </div>
+      <div style="padding:10px;border-top:1px solid var(--border);display:flex;gap:6px;">
+        <input type="text" id="manualNoteInput" placeholder="Quick note add karein..." style="margin:0;" />
+        <button onclick="addManualLine()" class="btn-gold">Add</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="avatar-engine.js"></script>
+  <script src="call-engine.js"></script>
+  <script>
+    const user = window.Session.get();
+    if (!user) location.href = 'index.html';
+
+    const roomId = new URLSearchParams(location.search).get('room') || 'MTG-2026-DAILY';
+    document.getElementById('roomTitle').textContent = `Room: ${roomId}`;
+
+    if (user.isAdmin) {
+      document.getElementById('extendBtn').classList.remove('hidden');
+      document.getElementById('forceMuteBtn').classList.remove('hidden');
+      document.getElementById('syncEndBtn').classList.remove('hidden');
+    }
+
+    window.logSilentGps(roomId, user.name);
+
+    let vocabList = [];
+    let transcriptLines = [];
+    let renderer = null;
+    let micStream = null;
+    let stopAnalyzer = null;
+    let recognition = null;
+    let timerInterval = null;
+    let secondsLeft = 0;
+    let queue = [];
+    let activeSpeaker = null;
+
+    async function boot() {
+      const cached = await window.AvatarEngine.getFromCache(user.id);
+      const canvas = document.getElementById('avatarCanvas');
+      renderer = window.AvatarEngine.startRenderer(canvas, cached ? cached.pngLink : '', user.name);
+
+      try {
+        const vRes = await window.PortalAPI.get({ action: 'getVocab' });
+        if (vRes.ok) vocabList = vRes.vocab || [];
+      } catch (_) {}
+
+      try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch (_) {}
+    }
+
+    function requestToSpeak() {
+      if (activeSpeaker && activeSpeaker.id === user.id) return;
+      if (!queue.some(q => q.id === user.id)) queue.push(user);
+      renderQueue();
+      if (!activeSpeaker) startNextSpeaker();
+    }
+
+    async function startNextSpeaker() {
+      if (!queue.length) {
+        activeSpeaker = null;
+        document.getElementById('spotlightCard').classList.remove('speaking');
+        document.getElementById('speakerLabel').textContent = 'Mic Standby (Muted)';
+        document.getElementById('timerPill').classList.add('hidden');
+        document.getElementById('doneSpeakBtn').classList.add('hidden');
+        document.getElementById('joinQueueBtn').classList.remove('hidden');
+        stopAudioAndSpeech();
+        return;
+      }
+
+      activeSpeaker = queue.shift();
+      renderQueue();
+      secondsLeft = 40;
+      document.getElementById('spotlightCard').classList.add('speaking');
+      document.getElementById('speakerLabel').textContent = `🟢 Speaking: ${activeSpeaker.name}`;
+      document.getElementById('timerPill').classList.remove('hidden');
+      document.getElementById('doneSpeakBtn').classList.remove('hidden');
+      document.getElementById('joinQueueBtn').classList.add('hidden');
+
+      updateTimerUI();
+      clearInterval(timerInterval);
+      timerInterval = setInterval(() => {
+        secondsLeft--;
+        updateTimerUI();
+        if (secondsLeft <= 0) finishSpeaking();
+      }, 1000);
+
+      await startAudioAndSpeech();
+    }
+
+    function updateTimerUI() {
+      const pill = document.getElementById('timerPill');
+      pill.textContent = `${secondsLeft}s`;
+      pill.classList.toggle('warn', secondsLeft <= 10);
+    }
+
+    function extendTimer() {
+      if (!activeSpeaker) return;
+      secondsLeft += 30;
+      updateTimerUI();
+    }
+
+    function finishSpeaking() {
+      clearInterval(timerInterval);
+      stopAudioAndSpeech();
+      activeSpeaker = null;
+      startNextSpeaker();
+    }
+
+    function forceMute() { finishSpeaking(); }
+
+    function renderQueue() {
+      const el = document.getElementById('queueList');
+      const status = document.getElementById('queueStatus');
+      if (!queue.length) {
+        el.textContent = '—';
+        status.textContent = activeSpeaker ? `${activeSpeaker.name} bol rahe hain.` : 'Queue khali hai — bolne ke liye button dabayein.';
+        return;
+      }
+      el.innerHTML = queue.map((q, i) => `<span class="badge badge-amber">#${i + 1} ${q.name}</span>`).join('');
+      status.textContent = `${queue.length} member(s) queue mein hain.`;
+    }
+
+    async function startAudioAndSpeech() {
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false
+        });
+        stopAnalyzer = window.AvatarEngine.attachMicAnalyzer(micStream, (lvl) => {
+          if (renderer) renderer.setAudioLevel(lvl);
+        });
+      } catch (_) {}
+
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) return;
+      recognition = new SR();
+      recognition.lang = 'en-IN';
+      recognition.continuous = true;
+      recognition.interimResults = false;
+
+      recognition.onresult = async (ev) => {
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          if (!ev.results[i].isFinal) continue;
+          const raw = ev.results[i][0].transcript.trim();
+          const corrected = window.applyVocabCorrection(raw, vocabList);
+          await recordLine(user.name, corrected);
+        }
+      };
+      recognition.onend = () => { if (activeSpeaker && activeSpeaker.id === user.id) try { recognition.start(); } catch (_) {} };
+      try { recognition.start(); } catch (_) {}
+    }
+
+    function stopAudioAndSpeech() {
+      if (stopAnalyzer) { stopAnalyzer(); stopAnalyzer = null; }
+      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      if (recognition) { try { recognition.onend = null; recognition.stop(); } catch (_) {} recognition = null; }
+      if (renderer) renderer.setAudioLevel(0);
+    }
+
+    async function recordLine(speaker, text) {
+      const entry = {
+        msgId: `${roomId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        meetingId: roomId,
+        speaker,
+        timestamp: Date.now(),
+        text
+      };
+      transcriptLines.push(entry);
+      await window.OutboxStore.add(entry);
+
+      const log = document.getElementById('transcriptLog');
+      if (log) {
+        const div = document.createElement('div');
+        div.className = 'tx-line';
+        const t = new Date(entry.timestamp).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+        div.innerHTML = `<div class="tx-meta">${t} • <strong>${speaker}</strong></div><div>${text}</div>`;
+        log.appendChild(div);
+        log.scrollTop = log.scrollHeight;
+      }
+      document.getElementById('syncDot').textContent = `🟡 ${transcriptLines.length} buffered`;
+    }
+
+    async function addManualLine() {
+      const inp = document.getElementById('manualNoteInput');
+      const txt = inp.value.trim();
+      if (!txt) return;
+      inp.value = '';
+      await recordLine(user.name, window.applyVocabCorrection(txt, vocabList));
+    }
+
+    async function syncAndSaveMeeting() {
+      finishSpeaking();
+      const dot = document.getElementById('syncDot');
+      dot.textContent = '⏳ Syncing to Sheet...';
+      const sorted = [...transcriptLines].sort((a, b) => a.timestamp - b.timestamp);
+      const rawText = sorted.map(l => `[${new Date(l.timestamp).toLocaleTimeString('en-IN')}] ${l.speaker}: ${l.text}`).join('\n');
+      const mom = window.formatMailReadyMoM(roomId, [user.name], sorted);
+
+      try {
+        const res = await window.PortalAPI.post({
+          action: 'saveMeetingTranscript',
+          meetingId: roomId,
+          dateTime: new Date().toISOString(),
+          attendees: user.name,
+          rawTranscript: rawText,
+          mailReadyMoM: mom,
+          syncStatus: 'Synced'
+        });
+        if (res.ok) {
+          await window.OutboxStore.clearByIds(sorted.map(l => l.msgId));
+          dot.textContent = '🟢 Synced';
+          alert('Meeting saved to Google Sheet! Admin Panel mein jaakar 1-Click Mail MoM copy karein.');
+        } else {
+          alert('Save failed: ' + res.error);
+        }
+      } catch (e) {
+        alert('Offline: Data safe in local outbox. Net aate hi auto-sync hoga.');
+      }
+    }
+
+    async function togglePiP() {
+      try {
+        const canvas = document.getElementById('avatarCanvas');
+        const vid = document.getElementById('pipVideo');
+        vid.srcObject = canvas.captureStream(15);
+        await vid.play();
+        if (document.pictureInPictureElement) await document.exitPictureInPicture();
+        else await vid.requestPictureInPicture();
+      } catch (e) {
+        alert('PiP is browser par supported nahi hai: ' + e.message);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
